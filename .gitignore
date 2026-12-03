@@ -1,0 +1,18 @@
+node_modules/
+.npm-cache/
+artifacts/
+cache/
+coverage/
+types/
+
+# Local-only configuration and ephemeral deployment data
+.env
+.env.*
+!.env.example
+deployments/*.json
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
