@@ -17,7 +17,8 @@
     "relayer": "tsx scripts/relayer.ts",
     "send:message": "tsx scripts/send-message.ts",
     "attack:replay": "tsx scripts/replay-attack.ts",
-    "check:replay": "tsx scripts/replay-check.ts"
+    "check:replay": "tsx scripts/replay-check.ts",
+    "benchmark": "tsx scripts/benchmark.ts"
   },
   "dependencies": {
     "@openzeppelin/contracts": "^5.6.1"

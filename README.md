@@ -202,3 +202,16 @@ Ganache виден `Revert reason: Already processed`). Обратите вни�
 сообщение, но может задержать или цензурировать доставку, а при компроментации ключа -
 подписывать ложные сообщения. Практические улучшения: multisig/validator set, threshold
 signatures, light-client verification или ZK proofs, finality confirmations и rate limits.
+
+## Testing & Data: benchmark
+
+Запустите обе сети, задеплойте контракты и оставьте релейер запущенным.
+В отдельном терминале выполните `npm run benchmark -- 20` (или 50/100).
+Скрипт отправляет сообщения последовательно, измеряет время от вызова
+sendMessage до первого наблюдения processedMessages=true на Chain B,
+проверяет сохранённый payload и наличие ровно одного MessageReceived.
+Опрос Chain B выполняется каждые 100 мс плюс время RPC. Таймаут — 60 с.
+Avg/Min/Max рассчитываются только для успешных сообщений; ошибки учитываются
+отдельно. CSV сохраняется в results/benchmark-<uuid>.csv.
+Для replay-проверки после benchmark выполните `npm run attack:replay`.
+Локальные измерения не отражают финальность или задержки публичных сетей.
