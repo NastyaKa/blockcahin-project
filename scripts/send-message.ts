@@ -136,12 +136,15 @@ async function main() {
   }
   const payload = toUtf8Bytes(text);
 
-  const providerA = new JsonRpcProvider(source.rpcUrl);
-  const sender = await resolveSender(providerA, options.from ?? "3");
+  if (source.chainId === destination.chainId) {
+    throw new Error("Source and destination must be different networks");
+  }
+  const sourceProvider = new JsonRpcProvider(source.rpcUrl);
+  const sender = await resolveSender(sourceProvider, options.from ?? "3");
   const senderAddress = await sender.getAddress();
-  const bridgeA = new Contract(source.contractAddress, artifact.abi, sender);
+  const sourceBridge = new Contract(source.contractAddress, artifact.abi, sender);
 
-  const sentTransaction = await bridgeA.sendMessage(
+  const sentTransaction = await sourceBridge.sendMessage(
     destination.chainId,
     destination.contractAddress,
     payload,
@@ -162,25 +165,25 @@ async function main() {
   if (!sentEvent) throw new Error("MessageSent event was not found");
   const messageId: string = sentEvent.args.messageId;
 
-  console.log("[Chain A] MessageSent");
+  console.log(`[${source.network}] MessageSent`);
   console.log(`  sender:    ${senderAddress}`);
   console.log(`  messageId: ${messageId}`);
   console.log(`  payload:   ${text}`);
   console.log(`  route:     ${source.network} → ${destination.network}`);
   console.log(`  tx:        ${sentTransaction.hash}`);
-  console.log("Waiting for the relayer to deliver it to Chain B...");
+  console.log(`Waiting for the relayer to deliver it to ${destination.network}...`);
 
-  const providerB = new JsonRpcProvider(destination.rpcUrl);
-  const bridgeB = new Contract(
+  const destinationProvider = new JsonRpcProvider(destination.rpcUrl);
+  const destinationBridge = new Contract(
     destination.contractAddress,
     artifact.abi,
-    providerB,
+    destinationProvider,
   );
 
   const deadline = Date.now() + 60_000;
   while (Date.now() < deadline) {
-    if (await bridgeB.processedMessages(messageId)) {
-      console.log("[Chain B] delivered: processed=true");
+    if (await destinationBridge.deliveredMessages(messageId)) {
+      console.log(`[${destination.network}] delivered=true`);
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 1_000));
@@ -188,7 +191,7 @@ async function main() {
 
   console.error(
     "Not delivered within 60 s — is `npm run relayer` running in another terminal? " +
-      "(it listens on chainA and delivers to chainB; other routes are not relayed yet)",
+      "(it must be running and funded on the destination network)",
   );
   process.exitCode = 1;
 }

@@ -36,8 +36,12 @@ function revertedOnChain(error: unknown): boolean {
 
 async function main() {
   const root = process.cwd();
-  const [chainB, artifact] = await Promise.all([
-    loadJson<Deployment>(path.join(root, "deployments", "chainB.json")),
+  const destinationName = process.argv[2] ?? "chainB";
+  if (!/^[a-zA-Z0-9_-]+$/.test(destinationName)) {
+    throw new Error("Destination must be a deployment name, for example chainA or chainB");
+  }
+  const [destination, artifact] = await Promise.all([
+    loadJson<Deployment>(path.join(root, "deployments", `${destinationName}.json`)),
     loadJson<{ abi: InterfaceAbi }>(
       path.join(
         root,
@@ -49,39 +53,39 @@ async function main() {
     ),
   ]);
 
-  const providerB = new JsonRpcProvider(chainB.rpcUrl);
-  const bridgeB = new Contract(chainB.contractAddress, artifact.abi, providerB);
+  const provider = new JsonRpcProvider(destination.rpcUrl);
+  const bridge = new Contract(destination.contractAddress, artifact.abi, provider);
 
-  const received = (await bridgeB.queryFilter("MessageReceived")) as EventLog[];
+  const received = (await bridge.queryFilter("MessageReceived")) as EventLog[];
   const last = received.at(-1);
   if (last === undefined) {
     throw new Error(
-      "No delivered messages on Chain B yet — run `npm run send:message` first",
+      `No delivered messages on ${destinationName} yet — send a message to it first`,
     );
   }
 
-  const raw = (await providerB.send("eth_getTransactionByHash", [
+  const raw = (await provider.send("eth_getTransactionByHash", [
     last.transactionHash,
   ])) as { data?: string; input?: string } | null;
   if (raw === null) {
-    throw new Error(`Transaction ${last.transactionHash} not found on Chain B`);
+    throw new Error(`Transaction ${last.transactionHash} not found on ${destinationName}`);
   }
   const originalData = raw.data && raw.data !== "0x" ? raw.data : raw.input;
   if (originalData === undefined || originalData === "0x") {
     throw new Error(
-      `Could not read the calldata of ${last.transactionHash} on Chain B`,
+      `Could not read the calldata of ${last.transactionHash} on ${destinationName}`,
     );
   }
 
-  const attacker = await providerB.getSigner(5);
-  console.log("Replaying the last receiveMessage transaction on Chain B");
+  const attacker = await provider.getSigner(5);
+  console.log(`Replaying the last receiveMessage transaction on ${destinationName}`);
   console.log(`  original tx: ${last.transactionHash}`);
   console.log(`  messageId:  ${last.args.messageId}`);
   console.log(`  attacker:   ${await attacker.getAddress()}`);
 
   try {
     const replayed = await attacker.sendTransaction({
-      to: chainB.contractAddress,
+      to: destination.contractAddress,
       data: originalData,
       gasLimit: 300_000,
     });

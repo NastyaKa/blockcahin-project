@@ -1,5 +1,5 @@
 import { expect } from "chai";
-import { getBytes, hexlify, toUtf8Bytes } from "ethers";
+import { getBytes, hexlify, keccak256, toUtf8Bytes } from "ethers";
 import { network } from "hardhat";
 
 describe("CrossChainBridge", function () {
@@ -84,5 +84,87 @@ describe("CrossChainBridge", function () {
         forgedSignature,
       ),
     ).to.be.revertedWith("Invalid relayer signature");
+  });
+
+  it("keeps a hash-locked message pending until the correct secret is revealed", async function () {
+    const { ethers } = await network.getOrCreate();
+    const [, trustedRelayer, sender, submitter] = await ethers.getSigners();
+    const bridge = await ethers.deployContract("CrossChainBridge", [trustedRelayer.address]);
+    await bridge.waitForDeployment();
+
+    const sourceChainId = 33_333n;
+    const sourceBridge = "0x3333333333333333333333333333333333333333";
+    const destinationChainId = (await ethers.provider.getNetwork()).chainId;
+    const destinationBridge = await bridge.getAddress();
+    const nonce = 9n;
+    const payload = toUtf8Bytes("release only with the secret");
+    const secret = keccak256(toUtf8Bytes("correct horse battery staple"));
+    const wrongSecret = keccak256(toUtf8Bytes("wrong secret"));
+    const hashlock = keccak256(secret);
+    const latestBlock = await ethers.provider.getBlock("latest");
+    const timelock = BigInt((latestBlock?.timestamp ?? 0) + 3_600);
+    const messageId = await bridge.computeHashLockedMessageId(
+      sourceChainId,
+      sourceBridge,
+      destinationChainId,
+      destinationBridge,
+      sender.address,
+      nonce,
+      payload,
+      hashlock,
+      timelock,
+    );
+    const signature = await trustedRelayer.signMessage(getBytes(messageId));
+    const bridgeAsSubmitter = bridge.connect(submitter) as typeof bridge;
+
+    await expect(
+      bridgeAsSubmitter.receiveHashLockedMessage(
+        sourceChainId,
+        sourceBridge,
+        sender.address,
+        nonce,
+        payload,
+        hashlock,
+        timelock,
+        signature,
+      ),
+    )
+      .to.emit(bridge, "HashLockedMessagePending")
+      .withArgs(
+        messageId,
+        sourceChainId,
+        sender.address,
+        nonce,
+        hashlock,
+        timelock,
+        payload,
+      );
+
+    expect(await bridge.processedMessages(messageId)).to.equal(true);
+    expect(await bridge.deliveredMessages(messageId)).to.equal(false);
+    await expect(bridge.getReceivedMessage(messageId)).to.be.revertedWith(
+      "Message not delivered",
+    );
+    await expect(
+      bridge.claimHashLockedMessage(messageId, wrongSecret),
+    ).to.be.revertedWith("Invalid secret");
+
+    await expect(bridge.claimHashLockedMessage(messageId, secret))
+      .to.emit(bridge, "HashLockedMessageClaimed")
+      .withArgs(messageId, secret);
+    expect(await bridge.deliveredMessages(messageId)).to.equal(true);
+    expect(await bridge.getReceivedMessage(messageId)).to.equal(hexlify(payload));
+    await expect(
+      bridgeAsSubmitter.receiveHashLockedMessage(
+        sourceChainId,
+        sourceBridge,
+        sender.address,
+        nonce,
+        payload,
+        hashlock,
+        timelock,
+        signature,
+      ),
+    ).to.be.revertedWith("Already processed");
   });
 });

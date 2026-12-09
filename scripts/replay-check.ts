@@ -2,6 +2,7 @@ import {
   Contract,
   Interface,
   JsonRpcProvider,
+  Wallet,
   getBytes,
   toUtf8Bytes,
   toUtf8String,
@@ -11,6 +12,7 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 type Deployment = {
+  network: string;
   chainId: number;
   rpcUrl: string;
   contractAddress: string;
@@ -25,32 +27,28 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
-async function main() {
-  const root = process.cwd();
-  const [chainA, chainB, artifact] = await Promise.all([
-    loadJson<Deployment>(path.join(root, "deployments", "chainA.json")),
-    loadJson<Deployment>(path.join(root, "deployments", "chainB.json")),
-    loadJson<{ abi: InterfaceAbi }>(
-      path.join(root, "artifacts", "contracts", "CrossChainBridge.sol", "CrossChainBridge.json"),
-    ),
-  ]);
+async function checkRoute(
+  source: Deployment,
+  destination: Deployment,
+  artifact: { abi: InterfaceAbi },
+  relayer: Wallet,
+) {
+  const sourceProvider = new JsonRpcProvider(source.rpcUrl);
+  const destinationProvider = new JsonRpcProvider(destination.rpcUrl);
+  const sender = await sourceProvider.getSigner(3);
+  const submitter = await destinationProvider.getSigner(4);
+  const sourceBridge = new Contract(source.contractAddress, artifact.abi, sender);
+  const destinationBridge = new Contract(destination.contractAddress, artifact.abi, submitter);
+  const payload = toUtf8Bytes(
+    `Replay check ${source.network} -> ${destination.network} ${new Date().toISOString()}`,
+  );
 
-  const providerA = new JsonRpcProvider(chainA.rpcUrl);
-  const providerB = new JsonRpcProvider(chainB.rpcUrl);
-  const sender = await providerA.getSigner(3);
-  const relayer = await providerA.getSigner(1);
-  const submitter = await providerB.getSigner(4);
-  const bridgeA = new Contract(chainA.contractAddress, artifact.abi, sender);
-  const bridgeB = new Contract(chainB.contractAddress, artifact.abi, submitter);
-
-  const payload = toUtf8Bytes(`Hello Chain B! ${new Date().toISOString()}`);
-  const sentTransaction = await bridgeA.sendMessage(
-    chainB.chainId,
-    chainB.contractAddress,
+  const sent = await sourceBridge.sendMessage(
+    destination.chainId,
+    destination.contractAddress,
     payload,
   );
-  const sentReceipt = await sentTransaction.wait();
-
+  const sentReceipt = await sent.wait();
   const contractInterface = new Interface(artifact.abi);
   const sentEvent = sentReceipt.logs
     .map((log: { topics: readonly string[]; data: string }) => {
@@ -61,45 +59,54 @@ async function main() {
       }
     })
     .find((event: LogDescription | null) => event?.name === "MessageSent");
-
   if (!sentEvent) throw new Error("MessageSent event was not found");
 
-  const { messageId, sourceChainId, sourceBridge, sender: sourceSender, nonce } = sentEvent.args;
+  const { messageId, sourceChainId, sourceBridge: bridge, sender: sourceSender, nonce } =
+    sentEvent.args;
   const signature = await relayer.signMessage(getBytes(messageId));
-
-  console.log("\n1. Message emitted on Chain A");
-  console.log(`   messageId: ${messageId}`);
-  console.log(`   payload:   ${toUtf8String(payload)}`);
-  console.log(`   tx:        ${sentTransaction.hash}`);
-
   const receiveArguments = [
     sourceChainId,
-    sourceBridge,
+    bridge,
     sourceSender,
     nonce,
     payload,
     signature,
   ] as const;
-  const receivedTransaction = await bridgeB.receiveMessage(...receiveArguments);
-  await receivedTransaction.wait();
+  const received = await destinationBridge.receiveMessage(...receiveArguments);
+  await received.wait();
 
-  console.log("\n2. Signed message accepted on Chain B");
-  console.log(`   processed: ${await bridgeB.processedMessages(messageId)}`);
-  console.log(`   tx:        ${receivedTransaction.hash}`);
-
-  console.log("\n3. Replaying the exact same message");
+  console.log(`\n${source.network} → ${destination.network}`);
+  console.log(`  messageId: ${messageId}`);
+  console.log(`  payload:   ${toUtf8String(payload)}`);
   try {
-    const replayTransaction = await bridgeB.receiveMessage(...receiveArguments);
-    await replayTransaction.wait();
+    const replayed = await destinationBridge.receiveMessage(...receiveArguments);
+    await replayed.wait();
     throw new Error("Replay unexpectedly succeeded");
   } catch (error) {
     const message = errorText(error);
     if (!message.includes("Already processed")) throw error;
-    console.log("   PASS: transaction reverted with 'Already processed'");
+    console.log("  PASS: replay reverted with 'Already processed'");
   }
 }
 
+async function main() {
+  const root = process.cwd();
+  const [chainA, chainB, artifact] = await Promise.all([
+    loadJson<Deployment>(path.join(root, "deployments", "chainA.json")),
+    loadJson<Deployment>(path.join(root, "deployments", "chainB.json")),
+    loadJson<{ abi: InterfaceAbi }>(
+      path.join(root, "artifacts", "contracts", "CrossChainBridge.sol", "CrossChainBridge.json"),
+    ),
+  ]);
+  const relayer = new Wallet(
+    process.env.RELAYER_PRIVATE_KEY ??
+      "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d",
+  );
+  await checkRoute(chainA, chainB, artifact, relayer);
+  await checkRoute(chainB, chainA, artifact, relayer);
+}
+
 main().catch((error) => {
-  console.error(error);
+  console.error(errorText(error));
   process.exitCode = 1;
 });

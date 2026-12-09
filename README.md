@@ -1,8 +1,17 @@
-# Cross-Blockchain Communication Prototype
+# Bidirectional Cross-Blockchain Communication Prototype
 
-An educational prototype for transferring signed messages between two local Ethereum networks.
-The contract on Chain A emits an event, a trusted relayer signs the `messageId`, and the contract
-on Chain B verifies the signature and prevents the same `messageId` from being processed twice.
+An educational prototype for transferring signed messages in both directions between two independent
+Ethereum-compatible networks. The same `CrossChainBridge` contract is deployed on Chain A and Chain B.
+A trusted relayer watches both contracts and delivers messages over both routes:
+
+```text
+Chain A  ── MessageSent ──> Relayer ── receiveMessage ──> Chain B
+Chain A  <─ receiveMessage ─ Relayer <── MessageSent ─── Chain B
+```
+
+The destination contract verifies the relayer signature and prevents the same `messageId` from being
+processed twice. An optional HTLC-style flow keeps a message pending until a secret is revealed before
+a deadline.
 
 ## Requirements
 
@@ -16,202 +25,187 @@ npm install
 npm run build
 ```
 
-## Local Testing
+## Local demo
 
-Testing the entire prototype takes a couple of minutes and requires five terminals in the project root.
-The nodes (terminals 1–2) and the relayer (terminal 4) must remain running; the message-sending
-and attack commands are executed in terminal 5.
+The full demo uses five terminals in the project root.
 
-Terminal 1 - Chain A (`chainId = 31337`, port 8545):
+Terminal 1 — Chain A (`chainId = 31337`, port 8545):
 
 ```powershell
 npm run node:a
 ```
 
-Terminal 2 - Chain B (`chainId = 31338`, port 8546):
+Terminal 2 — Chain B (`chainId = 31338`, port 8546):
 
 ```powershell
 npm run node:b
 ```
 
-Expected output: a list of accounts with 10000 ETH and the line
-`Started HTTP and WebSocket JSON-RPC server at http://127.0.0.1:8545` (and port 8546 in the second
-terminal).
-
-Terminal 3 - deployment to both networks:
+Terminal 3 — deploy the same bridge contract to both networks:
 
 ```powershell
 npm run deploy:a
 npm run deploy:b
 ```
 
-Expected output:
+Deployment data is written to `deployments/chainA.json` and `deployments/chainB.json`. These files are
+local because restarting a local node removes its contracts.
 
-```text
-chainA deployment complete
-  chainId:          31337
-  contract:         0x5FbDB2315678afecb367f032d93F642f64180aa3
-  trusted relayer:  0x70997970C51812dc3A010C7d01b50e0d17dc79C8
-  deployer:         0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-```
-
-A similar block is displayed for `chainB` (chainId 31338, a different contract address). The addresses
-are automatically saved in `deployments/chainA.json` and `deployments/chainB.json` —
-there is no need to enter them manually. These files are not intended to be committed: after
-restarting the local nodes, the contracts must be redeployed.
-
-Terminal 4 - relayer (start after deployment and leave running):
+Terminal 4 — start the bidirectional relayer:
 
 ```powershell
 npm run relayer
 ```
 
-Expected output:
+Expected startup output includes:
 
 ```text
-Relayer started
-  Chain A  rpc http://127.0.0.1:8545  chainId 31337  bridge 0x…
-  Chain B  rpc http://127.0.0.1:8546  chainId 31338  bridge 0x…
-  Relayer  0x70997970C51812dc3A010C7d01b50e0d17dc79C8 (trustedRelayer on Chain B)
-Listening for MessageSent events on Chain A...
+Bidirectional relayer started
+  Relayer  0x... (trusted on both chains)
+Listening in both directions: Chain A ↔ Chain B
 ```
 
-The relayer listens for `MessageSent` events on Chain A, signs the `messageId` using the relayer's key
-(Hardhat account #1, the same account that `deploy.ts` specifies as `trustedRelayer`), and submits
-`receiveMessage` on Chain B. Messages sent before the relayer starts are delivered at startup.
-If no contract exists at the specified address or the relayer's key does not correspond to the
-contract's `trustedRelayer` on Chain B, the relayer refuses to run and reports what needs to be fixed.
+The relayer uses the same identity on both networks and therefore must have native currency for gas on
+both networks. It checks that both bridge contracts trust its public address before it starts. It also
+processes historical `MessageSent` and `HashLockedMessageSent` events after a restart.
 
-Terminal 5 - sending a message:
+Terminal 5 — send normal messages in both directions:
 
 ```powershell
-npm run send:message -- "Hello Chain B!"
+npm run send:a:b -- "Hello Chain B!"
+npm run send:b:a -- "Hello Chain A!"
 ```
 
-Expected output in terminal 5:
-
-```text
-[Chain A] MessageSent
-  sender:    0x90F79bf6EB2c4f870365E785982E1f101E93b906
-  messageId: 0x…
-  payload:   Hello Chain B!
-  route:     chainA → chainB
-  tx:        0x…
-Waiting for the relayer to deliver it to Chain B...
-[Chain B] delivered: processed=true
-```
-
-Expected output in terminal 4 - three lines for each message:
-
-```text
-[Chain A] MessageSent 0x… nonce=0 payload="Hello Chain B!" tx=0x…
-[Relayer] signed 0x… with 0x70997970C51812dc3A010C7d01b50e0d17dc79C8
-[Chain B] MessageReceived 0x… tx=0x… block=2 (processed=true)
-```
-
-The message text is passed as an argument. Any number of messages can be sent consecutively,
-and the `nonce` will increase (0, 1, 2, …). The sender and route can also be specified using arguments,
-so no files need to be edited:
-
-```bash
-npm run send:message -- "Hello Chain B!"                      # sender - account #3 (default)
-npm run send:message -- --from 5 "Second message"             # sender - account #5
-npm run send:message -- --from 0x90f79bf6eb2c4f870365e785982e1f101e93b906 "By address"
-SEND_FROM=7 npm run send:message -- "From account 7"          # same option using an environment variable
-```
-
-Options: `--from <index|address>` specifies the sender on the Chain A node (default: 3);
-`--src <name>` / `--dst <name>` specify which files in `deployments/` to use for the
-source and destination networks (default: `chainA` → `chainB`). The same values can be set
-using the `SEND_FROM` / `SEND_SRC` / `SEND_DST` environment variables, and `--help`
-displays a quick reference. The relayer listens to Chain A and delivers messages to Chain B,
-so messages with a different `--src` are not currently relayed.
-
-In the same terminal 5, attempt a replay attack: the script takes the calldata of a previously
-accepted `receiveMessage` transaction (including the relayer's signature) and resubmits the
-same bytes from a different account:
+The generic command supports any configured route:
 
 ```powershell
-npm run attack:replay
+npm run send:message -- --src chainA --dst chainB --from 3 "A to B"
+npm run send:message -- --src chainB --dst chainA --from 5 "B to A"
 ```
 
-Expected output:
+`--from` accepts an unlocked account index or address on the source node. The relayer pays destination
+gas; the original sender pays source gas.
+
+## Replay protection
+
+Replay the latest accepted transaction on either destination:
+
+```powershell
+npm run attack:replay:b
+npm run attack:replay:a
+```
+
+Expected result:
 
 ```text
 PASS: transaction reverted with 'Already processed'
 ```
 
-Additional checks: `npm run check:replay` performs the same replay check using a single script,
-without a running relayer; `npm test` runs contract unit tests; `npm run typecheck` checks TypeScript types.
+`npm run check:replay` performs a standalone replay check in both directions without a running relayer.
 
-If all the steps above succeed, the prototype is working: the message has been delivered from Chain A
-to Chain B, and repeated delivery of the same `messageId` has been blocked by the contract.
+## Optional hash-locked messages
 
-### Contract Addresses
+The bridge also supports an HTLC-style conditional message:
 
-There is no need to enter addresses manually: `npm run deploy:a` / `npm run deploy:b` save them in
-`deployments/chainA.json` and `deployments/chainB.json`, and the relayer reads these files automatically.
+```text
+1. Sender chooses secret and publishes hashlock = keccak256(secret).
+2. Source bridge emits HashLockedMessageSent with hashlock and timelock.
+3. Relayer signs and creates a pending message on the destination.
+4. The destination does not mark it delivered until the correct secret is revealed.
+5. After the timelock, an unclaimed pending payload can be expired.
+```
 
-If the addresses need to be provided manually (for example, if the nodes are running on another machine),
-copy `.env.example` to `.env` and specify `RELAYER_BRIDGE_A` / `RELAYER_BRIDGE_B`
-(and `RELAYER_RPC_A` / `RELAYER_RPC_B` if necessary).
+Run the complete pending-and-claim demo in either direction:
 
-## Testing Across Different Networks (Hardhat + Ganache)
+```powershell
+npm run send:htlc:a:b -- "Conditional A to B"
+npm run send:htlc:b:a -- "Conditional B to A"
+```
 
-The basic scenario starts two nodes using the same Hardhat client. The prototype's ability to operate
-across different networks is better demonstrated by running Chain B with a different client —
-Ganache. It has its own set of accounts and keys, but the relayer still delivers the message.
-Ganache is installed along with the other dependencies (`npm install`).
+The default deadline is five minutes. It can be changed with `--ttl`, for example:
 
-1. Terminal 1 - Chain A, as usual: `npm run node:a`.
-2. Terminal 2 - Chain B on Ganache (port 8546, chainId 31338, its own accounts):
+```powershell
+npm run send:htlc -- --src chainA --dst chainB --ttl 600 "Release with secret"
+```
 
-   ```powershell
-   npm run node:b:ganache
-   ```
+This mechanism provides conditional finalization and timeout semantics. It is not a financial HTLC:
+the contract does not escrow assets. More importantly, it does **not** make a single trusted relayer
+trustless. A compromised relayer key can still authorize a fabricated message. Validator quorums,
+light-client proofs, or ZK proofs are needed to address that threat.
 
-3. Terminal 3: `npm run deploy:a`, followed by `npm run deploy:b:ganache`. The latter
-   compiles a Ganache-compatible version of the contract (its EVM does not support the
-   Cancun opcodes used in the main build), deploys it, registers the relayer address from Chain A as
-   `trustedRelayer` (the relayer account does not exist among Ganache's accounts), and funds that address
-   with 1 ETH on Chain B. The relayer needs to pay gas fees from the same address on the other network.
-4. Terminal 4 - relayer, as usual: `npm run relayer`.
-5. Terminal 5: `npm run send:message -- "Hello Ganache!"` (the `--from` options work
-   as in the basic scenario), followed by `npm run attack:replay`.
+## Contract architecture
 
-The expected results are the same: `delivered: processed=true` and `PASS` from the replay attack test
-(the Ganache log also displays `Revert reason: Already processed`). Note the account lists
-in terminals 1 and 2: they are different. The networks are independent, and the only link between
-them is the relayer's key. To return to two Hardhat nodes, stop Ganache, run
-`npm run node:b`, and redeploy the contract using `npm run deploy:b`.
+### Normal message
 
-## How the Contract Works
+1. `sendMessage` creates a globally scoped ID and emits `MessageSent`.
+2. The ID is `keccak256(abi.encode(...))` over source/destination chain IDs and bridge addresses,
+   sender, nonce, and payload.
+3. The relayer reads the event and signs the exact ID.
+4. `receiveMessage` recomputes the ID, recovers the signer with ECDSA, and checks
+   `trustedRelayer`.
+5. `processedMessages[messageId]` prevents replay and `deliveredMessages[messageId]` confirms delivery.
 
-1. `sendMessage` computes the `messageId` and emits `MessageSent`.
-2. `messageId` is computed using `keccak256(abi.encode(...))` over both networks and contracts,
-   the sender, nonce, and payload.
-3. The relayer reads the event and signs the bytes of the `messageId`.
-4. `receiveMessage` recomputes the ID, recovers the signer's address using ECDSA,
-   and compares it with `trustedRelayer`.
-5. Upon successful processing, `processedMessages[messageId]` is set to `true`. A repeated call
-   with the same data reverts with `Already processed`.
+### Hash-locked message
+
+`sendHashLockedMessage` and `receiveHashLockedMessage` include the hashlock and timelock in the signed
+ID. The destination first stores a pending record. `claimHashLockedMessage` verifies the preimage and
+finalizes delivery, while `expireHashLockedMessage` removes an unclaimed payload after the deadline.
+
+Both deployed contracts expose all send and receive functions. Direction is selected by the destination
+chain ID and bridge address, not by different contract code.
 
 ## Trust assumptions
 
-The prototype assumes a single honest relayer. It cannot modify an already signed message,
-but it can delay or censor delivery, and if its key is compromised, false messages can be signed.
-Practical improvements include a multisig/validator set, threshold signatures, light-client verification
-or ZK proofs, finality confirmations, and rate limits.
+The prototype assumes one honest relayer. ECDSA protects a relayer-signed message from third-party
+modification, and replay protection rejects duplicate IDs. However, the relayer can delay or censor an
+event, and a compromised relayer key can sign data that never appeared on the source chain.
 
-## Testing & Data: benchmark
+Production improvements include:
 
-Start both networks, deploy the contracts, and leave the relayer running.
-In a separate terminal, execute `npm run benchmark -- 20` (or use 50/100).
-The script sends messages sequentially, measures the time from the `sendMessage` call
-to the first observation of `processedMessages=true` on Chain B,
-verifies the stored payload, and checks that exactly one `MessageReceived` event exists.
-Chain B is polled every 100 ms plus RPC time. The timeout is 60 seconds.
-Avg/Min/Max are calculated only for successfully delivered messages; failures are counted
-separately. The CSV file is saved as `results/benchmark-<uuid>.csv`.
-To verify replay protection after the benchmark, execute `npm run attack:replay`.
-Local measurements do not reflect the finality or latency of public networks.
+- multiple independent relayers with a signature threshold;
+- source-chain finality requirements and reorganization handling;
+- durable queues, retries, nonce management, and monitoring;
+- rate limits and relayer balance alerts;
+- light-client, Merkle, or ZK verification of source events;
+- KMS/HSM-backed signing instead of a plaintext private key.
+
+## Bidirectional benchmark
+
+Start both networks, deploy both contracts, and leave the relayer running. Then run:
+
+```powershell
+npm run benchmark -- 20
+```
+
+The number is the message count **per direction**, so this example sends 20 A→B and 20 B→A messages.
+For every message, the benchmark measures from the source `sendMessage` call until
+`deliveredMessages=true` on the destination, verifies the stored payload, and requires exactly one
+`MessageReceived` event. Results are saved as `results/benchmark-<uuid>.csv` with a `direction` column.
+Local latency does not represent public-chain confirmation or finality time.
+
+## Different local clients: Hardhat + Ganache
+
+To demonstrate communication between independent clients, replace the second Hardhat node with Ganache:
+
+```powershell
+npm run node:a
+npm run node:b:ganache
+npm run deploy:a
+npm run deploy:b:ganache
+npm run relayer
+```
+
+`deploy:b:ganache` compiles a Ganache-compatible contract, deploys it, registers the same relayer
+identity, and funds that address with one test ETH on Chain B. Ganache's unlocked accounts can send
+B→A messages, while the shared relayer identity submits destination transactions in both directions.
+
+## Configuration and checks
+
+Copy `.env.example` to `.env` to override RPC URLs, bridge addresses, or the development relayer key.
+Never reuse the included Hardhat test key on a public network.
+
+```powershell
+npm run build
+npm run typecheck
+npm test
+```

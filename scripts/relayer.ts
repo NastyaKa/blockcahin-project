@@ -18,7 +18,7 @@ type Deployment = {
   trustedRelayer: string;
 };
 
-type RelayTask = {
+type BaseRelayTask = {
   messageId: string;
   sourceChainId: bigint;
   destinationChainId: bigint;
@@ -28,6 +28,23 @@ type RelayTask = {
   nonce: bigint;
   payload: string;
   sourceTransactionHash: string;
+};
+
+type RelayTask =
+  | (BaseRelayTask & { kind: "plain" })
+  | (BaseRelayTask & {
+      kind: "hash-locked";
+      hashlock: string;
+      timelock: bigint;
+    });
+
+type ChainContext = {
+  name: string;
+  deployment: Deployment;
+  provider: JsonRpcProvider;
+  chainId: bigint;
+  bridge: Contract;
+  submitBridge: Contract;
 };
 
 async function loadJson<T>(filePath: string): Promise<T> {
@@ -51,8 +68,13 @@ function shortId(messageId: string): string {
   return `${messageId.slice(0, 10)}..${messageId.slice(-4)}`;
 }
 
-function taskFromEventLog(event: EventLog): RelayTask {
+function sameAddress(left: string, right: string): boolean {
+  return left.toLowerCase() === right.toLowerCase();
+}
+
+function plainTask(event: EventLog): RelayTask {
   return {
+    kind: "plain",
     messageId: event.args.messageId,
     sourceChainId: event.args.sourceChainId,
     destinationChainId: event.args.destinationChainId,
@@ -65,6 +87,23 @@ function taskFromEventLog(event: EventLog): RelayTask {
   };
 }
 
+function hashLockedTask(event: EventLog): RelayTask {
+  return {
+    kind: "hash-locked",
+    messageId: event.args.messageId,
+    sourceChainId: event.args.sourceChainId,
+    destinationChainId: event.args.destinationChainId,
+    sourceBridge: event.args.sourceBridge,
+    destinationBridge: event.args.destinationBridge,
+    sender: event.args.sender,
+    nonce: event.args.nonce,
+    payload: event.args.payload,
+    hashlock: event.args.hashlock,
+    timelock: event.args.timelock,
+    sourceTransactionHash: event.transactionHash,
+  };
+}
+
 async function main() {
   try {
     process.loadEnvFile();
@@ -73,187 +112,241 @@ async function main() {
   }
 
   const root = process.cwd();
-  const [chainA, chainB, artifact] = await Promise.all([
+  const [deploymentA, deploymentB, artifact] = await Promise.all([
     loadJson<Deployment>(path.join(root, "deployments", "chainA.json")),
     loadJson<Deployment>(path.join(root, "deployments", "chainB.json")),
     loadJson<{ abi: InterfaceAbi }>(
-      path.join(
-        root,
-        "artifacts",
-        "contracts",
-        "CrossChainBridge.sol",
-        "CrossChainBridge.json",
-      ),
+      path.join(root, "artifacts", "contracts", "CrossChainBridge.sol", "CrossChainBridge.json"),
     ),
   ]);
 
-  const rpcUrlA = process.env.RELAYER_RPC_A ?? chainA.rpcUrl;
-  const rpcUrlB = process.env.RELAYER_RPC_B ?? chainB.rpcUrl;
-  const bridgeAddressA = process.env.RELAYER_BRIDGE_A ?? chainA.contractAddress;
-  const bridgeAddressB = process.env.RELAYER_BRIDGE_B ?? chainB.contractAddress;
+  deploymentA.rpcUrl = process.env.RELAYER_RPC_A ?? deploymentA.rpcUrl;
+  deploymentB.rpcUrl = process.env.RELAYER_RPC_B ?? deploymentB.rpcUrl;
+  deploymentA.contractAddress = process.env.RELAYER_BRIDGE_A ?? deploymentA.contractAddress;
+  deploymentB.contractAddress = process.env.RELAYER_BRIDGE_B ?? deploymentB.contractAddress;
 
-  const providerA = new JsonRpcProvider(rpcUrlA);
-  const providerB = new JsonRpcProvider(rpcUrlB);
+  const providerA = new JsonRpcProvider(deploymentA.rpcUrl);
+  const providerB = new JsonRpcProvider(deploymentB.rpcUrl);
   providerA.pollingInterval = 1_000;
+  providerB.pollingInterval = 1_000;
 
   const relayerKey =
     process.env.RELAYER_PRIVATE_KEY ??
     "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
   const relayer = new Wallet(relayerKey);
   const relayerAddress = relayer.address;
-  const submitter = relayer.connect(providerB);
-
-  const bridgeA = new Contract(bridgeAddressA, artifact.abi, providerA);
-  const bridgeB = new Contract(bridgeAddressB, artifact.abi, submitter);
 
   const [networkA, networkB, codeA, codeB] = await Promise.all([
     providerA.getNetwork(),
     providerB.getNetwork(),
-    providerA.getCode(bridgeAddressA),
-    providerB.getCode(bridgeAddressB),
+    providerA.getCode(deploymentA.contractAddress),
+    providerB.getCode(deploymentB.contractAddress),
   ]);
+  if (codeA === "0x") throw new Error(`No contract at ${deploymentA.contractAddress} on Chain A`);
+  if (codeB === "0x") throw new Error(`No contract at ${deploymentB.contractAddress} on Chain B`);
 
-  if (codeA === "0x") {
-    throw new Error(
-      `No contract at ${bridgeAddressA} on Chain A (${rpcUrlA}) — run npm run deploy:a`,
-    );
-  }
-  if (codeB === "0x") {
-    throw new Error(
-      `No contract at ${bridgeAddressB} on Chain B (${rpcUrlB}) — run npm run deploy:b`,
-    );
+  const chainA: ChainContext = {
+    name: "Chain A",
+    deployment: deploymentA,
+    provider: providerA,
+    chainId: networkA.chainId,
+    bridge: new Contract(deploymentA.contractAddress, artifact.abi, providerA),
+    submitBridge: new Contract(deploymentA.contractAddress, artifact.abi, relayer.connect(providerA)),
+  };
+  const chainB: ChainContext = {
+    name: "Chain B",
+    deployment: deploymentB,
+    provider: providerB,
+    chainId: networkB.chainId,
+    bridge: new Contract(deploymentB.contractAddress, artifact.abi, providerB),
+    submitBridge: new Contract(deploymentB.contractAddress, artifact.abi, relayer.connect(providerB)),
+  };
+
+  const [trustedA, trustedB, balanceA, balanceB] = await Promise.all([
+    chainA.bridge.trustedRelayer() as Promise<string>,
+    chainB.bridge.trustedRelayer() as Promise<string>,
+    providerA.getBalance(relayerAddress),
+    providerB.getBalance(relayerAddress),
+  ]);
+  for (const [chain, trusted] of [[chainA, trustedA], [chainB, trustedB]] as const) {
+    if (!sameAddress(trusted, relayerAddress)) {
+      throw new Error(`${relayerAddress} is not trusted by ${chain.name} bridge (${trusted})`);
+    }
   }
 
-  const trustedB = (await bridgeB.trustedRelayer()) as string;
-  if (trustedB !== relayerAddress) {
-    throw new Error(
-      `Relayer key ${relayerAddress} is not the trustedRelayer of the Chain B bridge ` +
-        `(${trustedB}); check the addresses or redeploy with deploy.ts (account #1 is the relayer)`,
+  console.log("Bidirectional relayer started");
+  console.log(`  Chain A  rpc ${deploymentA.rpcUrl}  chainId ${chainA.chainId}  bridge ${deploymentA.contractAddress}`);
+  console.log(`  Chain B  rpc ${deploymentB.rpcUrl}  chainId ${chainB.chainId}  bridge ${deploymentB.contractAddress}`);
+  console.log(`  Relayer  ${relayerAddress} (trusted on both chains)`);
+  if (balanceA === 0n || balanceB === 0n) {
+    console.warn(
+      `  Warning: relayer balance is zero on ${[
+        balanceA === 0n ? "Chain A" : "",
+        balanceB === 0n ? "Chain B" : "",
+      ].filter(Boolean).join(" and ")}`,
     );
   }
-
-  console.log("Relayer started");
-  console.log(
-    `  Chain A  rpc ${rpcUrlA}  chainId ${networkA.chainId}  bridge ${bridgeAddressA}`,
-  );
-  console.log(
-    `  Chain B  rpc ${rpcUrlB}  chainId ${networkB.chainId}  bridge ${bridgeAddressB}`,
-  );
-  console.log(`  Relayer  ${relayerAddress} (trustedRelayer on Chain B)`);
-  const relayerBalanceB = await providerB.getBalance(relayerAddress);
-  if (relayerBalanceB === 0n) {
-    console.log(
-      "  Note:     the relayer has 0 ETH on Chain B — receiveMessage will fail; " +
-        "for the ganache demo run npm run deploy:b:ganache (it funds the relayer)",
-    );
-  }
-  console.log("Listening for MessageSent events on Chain A...");
+  console.log("Listening in both directions: Chain A ↔ Chain B");
 
   let relayedCount = 0;
 
-  async function relay(task: RelayTask): Promise<void> {
-    if (task.destinationChainId !== networkB.chainId) {
-      console.log(
-        `  [skip]    ${shortId(task.messageId)} is addressed to chain ${task.destinationChainId}, not this Chain B`,
-      );
-      return;
-    }
-    if (task.destinationBridge !== bridgeAddressB) {
-      console.log(
-        `  [skip]    ${shortId(task.messageId)} is addressed to bridge ${task.destinationBridge}, not this one`,
-      );
-      return;
-    }
-    if (await bridgeB.processedMessages(task.messageId)) {
-      console.log(`  [skip]    ${shortId(task.messageId)} is already processed on Chain B`);
-      return;
-    }
+  function createDirection(source: ChainContext, destination: ChainContext) {
+    let queue: Promise<unknown> = Promise.resolve();
 
-    console.log(
-      `  [Chain A] MessageSent ${shortId(task.messageId)} nonce=${task.nonce} ` +
-        `payload=${describePayload(task.payload)} tx=${task.sourceTransactionHash}`,
-    );
-
-    const signature = await relayer.signMessage(getBytes(task.messageId));
-    console.log(`  [Relayer] signed ${shortId(task.messageId)} with ${relayerAddress}`);
-
-    const transaction = await bridgeB.receiveMessage(
-      task.sourceChainId,
-      task.sourceBridge,
-      task.sender,
-      task.nonce,
-      task.payload,
-      signature,
-    );
-    const receipt = await transaction.wait();
-    console.log(
-      `  [Chain B] MessageReceived ${shortId(task.messageId)} tx=${transaction.hash} ` +
-        `block=${receipt?.blockNumber ?? "?"} (processed=${await bridgeB.processedMessages(task.messageId)})`,
-    );
-    relayedCount += 1;
-  }
-
-  let queue: Promise<unknown> = Promise.resolve();
-  function enqueueRelay(task: RelayTask): void {
-    queue = queue.then(async () => {
-      try {
-        await relay(task);
-      } catch (error) {
-        console.error(
-          `  [error]   relaying ${shortId(task.messageId)} failed: ${errorText(error)}`,
-        );
+    async function relay(task: RelayTask): Promise<void> {
+      if (
+        task.sourceChainId !== source.chainId ||
+        !sameAddress(task.sourceBridge, source.deployment.contractAddress)
+      ) {
+        console.log(`  [skip] ${shortId(task.messageId)} has an invalid source route`);
+        return;
       }
-    });
-  }
+      if (
+        task.destinationChainId !== destination.chainId ||
+        !sameAddress(task.destinationBridge, destination.deployment.contractAddress)
+      ) {
+        console.log(`  [skip] ${shortId(task.messageId)} is not addressed to ${destination.name}`);
+        return;
+      }
+      if (await destination.bridge.processedMessages(task.messageId)) {
+        console.log(`  [skip] ${shortId(task.messageId)} is already processed on ${destination.name}`);
+        return;
+      }
 
-  // Deliver messages that were emitted before the relayer was started.
-  const pastEvents = (await bridgeA.queryFilter("MessageSent")) as EventLog[];
-  const pending: RelayTask[] = [];
-  for (const event of pastEvents) {
-    const task = taskFromEventLog(event);
-    if (!(await bridgeB.processedMessages(task.messageId))) {
-      pending.push(task);
+      console.log(
+        `  [${source.name}] ${task.kind === "plain" ? "MessageSent" : "HashLockedMessageSent"} ` +
+          `${shortId(task.messageId)} nonce=${task.nonce} payload=${describePayload(task.payload)} ` +
+          `tx=${task.sourceTransactionHash}`,
+      );
+      const signature = await relayer.signMessage(getBytes(task.messageId));
+      const transaction =
+        task.kind === "plain"
+          ? await destination.submitBridge.receiveMessage(
+              task.sourceChainId,
+              task.sourceBridge,
+              task.sender,
+              task.nonce,
+              task.payload,
+              signature,
+            )
+          : await destination.submitBridge.receiveHashLockedMessage(
+              task.sourceChainId,
+              task.sourceBridge,
+              task.sender,
+              task.nonce,
+              task.payload,
+              task.hashlock,
+              task.timelock,
+              signature,
+            );
+      const receipt = await transaction.wait();
+      console.log(
+        `  [${destination.name}] ${task.kind === "plain" ? "MessageReceived" : "HashLockedMessagePending"} ` +
+          `${shortId(task.messageId)} tx=${transaction.hash} block=${receipt?.blockNumber ?? "?"}`,
+      );
+      relayedCount += 1;
     }
-  }
-  if (pastEvents.length > 0) {
-    console.log(
-      `Backlog: ${pastEvents.length} MessageSent event(s) on Chain A, ` +
-        `${pending.length} not delivered yet`,
-    );
-  }
-  for (const task of pending) {
-    await relay(task);
+
+    function enqueue(task: RelayTask): void {
+      queue = queue.then(async () => {
+        try {
+          await relay(task);
+        } catch (error) {
+          console.error(
+            `  [error] ${source.name} → ${destination.name} ${shortId(task.messageId)}: ${errorText(error)}`,
+          );
+        }
+      });
+    }
+
+    async function start(): Promise<void> {
+      source.bridge.on(
+        "MessageSent",
+        (
+          messageId: string,
+          sourceChainId: bigint,
+          destinationChainId: bigint,
+          sourceBridge: string,
+          destinationBridge: string,
+          sender: string,
+          nonce: bigint,
+          payload: string,
+          event: ContractEventPayload,
+        ) => {
+          enqueue({
+            kind: "plain",
+            messageId,
+            sourceChainId,
+            destinationChainId,
+            sourceBridge,
+            destinationBridge,
+            sender,
+            nonce,
+            payload,
+            sourceTransactionHash: event.log.transactionHash,
+          });
+        },
+      );
+      source.bridge.on(
+        "HashLockedMessageSent",
+        (
+          messageId: string,
+          sourceChainId: bigint,
+          destinationChainId: bigint,
+          sourceBridge: string,
+          destinationBridge: string,
+          sender: string,
+          nonce: bigint,
+          hashlock: string,
+          timelock: bigint,
+          payload: string,
+          event: ContractEventPayload,
+        ) => {
+          enqueue({
+            kind: "hash-locked",
+            messageId,
+            sourceChainId,
+            destinationChainId,
+            sourceBridge,
+            destinationBridge,
+            sender,
+            nonce,
+            payload,
+            hashlock,
+            timelock,
+            sourceTransactionHash: event.log.transactionHash,
+          });
+        },
+      );
+
+      const [plainEvents, lockedEvents] = await Promise.all([
+        source.bridge.queryFilter("MessageSent") as Promise<EventLog[]>,
+        source.bridge.queryFilter("HashLockedMessageSent") as Promise<EventLog[]>,
+      ]);
+      const backlog = [
+        ...plainEvents.map((event) => ({ event, task: plainTask(event) })),
+        ...lockedEvents.map((event) => ({ event, task: hashLockedTask(event) })),
+      ].sort(
+        (left, right) =>
+          left.event.blockNumber - right.event.blockNumber || left.event.index - right.event.index,
+      );
+      if (backlog.length > 0) {
+        console.log(`Backlog ${source.name} → ${destination.name}: ${backlog.length} event(s)`);
+      }
+      for (const item of backlog) enqueue(item.task);
+      await queue;
+    }
+
+    return { start };
   }
 
-  bridgeA.on(
-    "MessageSent",
-    (
-      messageId: string,
-      sourceChainId: bigint,
-      destinationChainId: bigint,
-      sourceBridge: string,
-      destinationBridge: string,
-      sender: string,
-      nonce: bigint,
-      payload: string,
-      event: ContractEventPayload,
-    ) => {
-      enqueueRelay({
-        messageId,
-        sourceChainId,
-        destinationChainId,
-        sourceBridge,
-        destinationBridge,
-        sender,
-        nonce,
-        payload,
-        sourceTransactionHash: event.log.transactionHash,
-      });
-    },
-  );
+  const aToB = createDirection(chainA, chainB);
+  const bToA = createDirection(chainB, chainA);
+  await Promise.all([aToB.start(), bToA.start()]);
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.once(signal, () => {
+    process.once(signal, async () => {
+      await Promise.all([chainA.bridge.removeAllListeners(), chainB.bridge.removeAllListeners()]);
       console.log(`\nRelayer stopped (${relayedCount} message(s) relayed)`);
       process.exit(0);
     });
@@ -263,9 +356,7 @@ async function main() {
 main().catch((error) => {
   console.error(errorText(error));
   console.error(
-    "\nHint: deployments/chainA.json and deployments/chainB.json must exist — " +
-      "start both nodes and run npm run deploy:a && npm run deploy:b first, " +
-      "or set RELAYER_BRIDGE_A / RELAYER_BRIDGE_B (see .env.example).",
+    "\nHint: start both nodes and deploy the bridge to both networks before starting the relayer.",
   );
   process.exitCode = 1;
 });
