@@ -17,12 +17,20 @@ a deadline.
 
 - Node.js 22.13+ (tested with Node.js 24)
 - npm
+- Python 3.10+ (only needed to generate benchmark charts)
 
 ## Installation
 
 ```powershell
 npm install
 npm run build
+```
+
+To install the charting dependency in a project-local virtual environment on Windows:
+
+```powershell
+py -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
 ## Local demo
@@ -182,6 +190,14 @@ For every message, the benchmark measures from the source `sendMessage` call unt
 `deliveredMessages=true` on the destination, verifies the stored payload, and requires exactly one
 `MessageReceived` event. Results are saved as `results/benchmark-<uuid>.csv` with a `direction` column.
 Local latency does not represent public-chain confirmation or finality time.
+
+Generate a PNG chart from a benchmark CSV:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\visualize.py results\benchmark-<uuid>.csv
+```
+
+The chart is written next to the CSV with the same base filename.
 
 ## Different local clients: Hardhat + Ganache
 
